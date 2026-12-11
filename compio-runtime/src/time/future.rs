@@ -41,13 +41,16 @@ impl Future for TimerFuture {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.rt.borrow_mut().poll_timer(cx, &self.key)
+        let (poll, old_waker) = self.rt.borrow_mut().poll_timer(cx, &self.key);
+        drop(old_waker);
+        poll
     }
 }
 
 impl Drop for TimerFuture {
     fn drop(&mut self) {
-        self.rt.borrow_mut().cancel(&self.key)
+        let waker = self.rt.borrow_mut().cancel(&self.key);
+        drop(waker);
     }
 }
 
@@ -86,16 +89,17 @@ pin_project! {
     pub struct Timeout<F> {
         #[pin]
         fut: F,
-        sleep: Sleep,
+        sleep: Option<Sleep>,
     }
 }
 
 impl<F: Future> Timeout<F> {
     pub(crate) fn new(instant: Instant, fut: F) -> Self {
-        Self {
-            fut,
-            sleep: Sleep::new(instant),
-        }
+        Self::from_sleep(Some(Sleep::new(instant)), fut)
+    }
+
+    pub(crate) fn from_sleep(sleep: Option<Sleep>, fut: F) -> Self {
+        Self { fut, sleep }
     }
 }
 
@@ -109,9 +113,12 @@ impl<F: Future> Future for Timeout<F> {
             return Poll::Ready(Ok(out));
         }
 
-        match Pin::new(me.sleep).poll(cx) {
-            Poll::Ready(()) => Poll::Ready(Err(Elapsed(()))),
-            Poll::Pending => Poll::Pending,
+        match me.sleep {
+            Some(sleep) => match Pin::new(sleep).poll(cx) {
+                Poll::Ready(()) => Poll::Ready(Err(Elapsed(()))),
+                Poll::Pending => Poll::Pending,
+            },
+            None => Poll::Pending,
         }
     }
 }

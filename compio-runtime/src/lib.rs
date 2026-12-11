@@ -32,6 +32,8 @@ pub mod fd;
 #[cfg(feature = "time")]
 pub mod time;
 
+#[cfg(feature = "test-util")]
+use std::cell::Cell;
 #[cfg(feature = "time")]
 use std::sync::Arc;
 use std::{
@@ -53,16 +55,45 @@ use compio_executor::{Executor, ExecutorConfig};
 pub use compio_executor::{JoinError, JoinHandle, ResumeUnwind, SpawnMeta, console};
 use compio_log::{debug, instrument};
 
-use crate::affinity::bind_to_cpu_set;
 #[cfg(feature = "time")]
 use crate::time::TimerRuntime;
+use crate::{affinity::bind_to_cpu_set, waker::RootWakerSlot};
 pub use crate::{attacher::*, cancel::CancelToken, future::*};
 
 scoped_tls::scoped_thread_local!(static CURRENT_RUNTIME: Runtime);
 
 #[cold]
+#[track_caller]
 fn not_in_compio_runtime() -> ! {
     panic!("not in a compio runtime")
+}
+
+#[cfg(feature = "test-util")]
+struct AutoAdvanceInhibitGuard(Rc<Cell<usize>>);
+
+#[cfg(feature = "test-util")]
+impl AutoAdvanceInhibitGuard {
+    fn new(count: Rc<Cell<usize>>) -> Self {
+        count.set(
+            count
+                .get()
+                .checked_add(1)
+                .expect("auto_advance_inhibit_count overflow"),
+        );
+        Self(count)
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl Drop for AutoAdvanceInhibitGuard {
+    fn drop(&mut self) {
+        self.0.set(
+            self.0
+                .get()
+                .checked_sub(1)
+                .expect("auto_advance_inhibit_count underflow"),
+        );
+    }
 }
 
 /// The async runtime of compio.
@@ -74,6 +105,9 @@ pub struct Runtime {
     driver: Rc<RefCell<Proactor>>,
     #[cfg(feature = "time")]
     timer_runtime: Rc<RefCell<TimerRuntime>>,
+    root_woken: RootWakerSlot,
+    #[cfg(feature = "test-util")]
+    auto_advance_inhibit_count: Rc<Cell<usize>>,
 }
 
 impl Debug for Runtime {
@@ -118,6 +152,7 @@ impl Runtime {
     /// ## Panics
     ///
     /// This method will panic if there is no running [`Runtime`].
+    #[track_caller]
     pub fn with_current<T, F: FnOnce(&Self) -> T>(f: F) -> T {
         if CURRENT_RUNTIME.is_set() {
             CURRENT_RUNTIME.with(f)
@@ -186,16 +221,17 @@ impl Runtime {
         let future = console::instrument_block_on(meta, future);
         let result = catch_unwind(AssertUnwindSafe(|| {
             self.enter(|| {
-                let waker = self.waker();
-                let mut context = Context::from_waker(&waker);
+                let root = self.root_woken.enter(|| self.waker());
+                let mut context = Context::from_waker(root.waker());
                 let mut future = std::pin::pin!(future);
                 loop {
+                    root.clear();
                     if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
                         self.run();
                         return result;
                     }
                     let remaining_tasks = self.run();
-                    if remaining_tasks {
+                    if remaining_tasks || root.take_woken() {
                         self.poll_with(Some(Duration::ZERO));
                     } else {
                         self.poll();
@@ -296,6 +332,8 @@ impl Runtime {
         // The closure is what the console reports as the blocking task, so the
         // future waiting for it below is not reported at all.
         let f = console::instrument_blocking(meta, f);
+        #[cfg(feature = "test-util")]
+        let inhibit = AutoAdvanceInhibitGuard::new(self.auto_advance_inhibit_count.clone());
         let op = Asyncify::new(move || {
             // TODO: Refactor blocking pool and handle panic within worker and
             // propagate it back
@@ -303,7 +341,14 @@ impl Runtime {
             BufResult(Ok(0), res)
         });
         let submit = self.submit(op);
-        self.spawn_at(submit.map(|res| res.1.into_inner()), SpawnMeta::untracked())
+        self.spawn_at(
+            submit.map(move |res| {
+                #[cfg(feature = "test-util")]
+                drop(inhibit);
+                res.1.into_inner()
+            }),
+            SpawnMeta::untracked(),
+        )
     }
 
     /// Attach a raw file descriptor/handle/socket to the runtime.
@@ -335,6 +380,41 @@ impl Runtime {
         self.driver.borrow_mut().flush()
     }
 
+    #[cfg(feature = "test-util")]
+    pub(crate) fn wake_timers(&self) {
+        self.wake_expired_timers();
+    }
+
+    #[cfg(feature = "time")]
+    fn wake_expired_timers(&self) {
+        let expired = self.timer_runtime.borrow_mut().take_expired();
+        for w in expired {
+            w.wake();
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    #[track_caller]
+    pub(crate) fn pause_clock(&self) {
+        self.timer_runtime.borrow_mut().pause();
+    }
+
+    #[cfg(feature = "test-util")]
+    #[track_caller]
+    pub(crate) fn resume_clock(&self) {
+        self.timer_runtime.borrow().resume();
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn assert_paused_clock(&self) {
+        self.timer_runtime.borrow().assert_paused();
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn advance_paused_clock(&self, duration: Duration) {
+        self.timer_runtime.borrow().advance_paused(duration);
+    }
+
     /// Low level API to control the runtime.
     ///
     /// Get the timeout value to be passed to [`Proactor::poll`].
@@ -363,7 +443,19 @@ impl Runtime {
     pub fn poll_with(&self, timeout: Option<Duration>) {
         instrument!(compio_log::Level::DEBUG, "poll_with");
 
+        #[cfg(feature = "test-util")]
+        if time::did_pause_clock() && self.poll_paused(timeout) {
+            return;
+        }
+
         let mut driver = self.driver.borrow_mut();
+        Self::poll_driver(&mut driver, timeout);
+        drop(driver);
+        #[cfg(feature = "time")]
+        self.wake_expired_timers();
+    }
+
+    fn poll_driver(driver: &mut Proactor, timeout: Option<Duration>) {
         match driver.poll(timeout) {
             Ok(()) => {}
             Err(e) => match e.kind() {
@@ -373,8 +465,46 @@ impl Runtime {
                 _ => panic!("{e:?}"),
             },
         }
-        #[cfg(feature = "time")]
-        self.timer_runtime.borrow_mut().wake();
+    }
+
+    #[cfg(feature = "test-util")]
+    fn poll_paused(&self, timeout: Option<Duration>) -> bool {
+        let Some(paused) = self.timer_runtime.borrow().paused_clock() else {
+            return false;
+        };
+        if !paused.is_paused() {
+            return false;
+        }
+
+        let mut driver = self.driver.borrow_mut();
+        let was_notified = driver.flush();
+        Self::poll_driver(&mut driver, Some(Duration::ZERO));
+
+        let root_was_woken = self.root_woken.is_woken();
+
+        if !was_notified && !root_was_woken && !self.executor.has_task() {
+            match timeout {
+                Some(dur) if dur.is_zero() => {}
+                Some(dur) if self.auto_advance_inhibit_count.get() == 0 => {
+                    if let Some(deadline) = self.timer_runtime.borrow().next_deadline() {
+                        let target = paused
+                            .now()
+                            .checked_add(dur)
+                            .map_or(deadline, |limit| deadline.min(limit));
+                        paused.advance_to(target);
+                    }
+                }
+                _ => {
+                    // Either no pending timers (`None`), or auto-advance is
+                    // inhibited by an in-flight `spawn_blocking` task. Park
+                    // until I/O or the blocking task wakes the driver.
+                    Self::poll_driver(&mut driver, None);
+                }
+            }
+        }
+        drop(driver);
+        self.wake_expired_timers();
+        true
     }
 
     /// Get buffer pool of the runtime.
@@ -462,6 +592,28 @@ impl criterion::async_executor::AsyncExecutor for &Runtime {
     }
 }
 
+#[cfg(feature = "time")]
+#[derive(Debug, Clone, Default)]
+enum BuilderClock {
+    #[default]
+    Real,
+    Custom(time::ClockHandle),
+    #[cfg(feature = "test-util")]
+    Paused,
+}
+
+#[cfg(feature = "time")]
+impl BuilderClock {
+    fn build(&self) -> time::RuntimeClock {
+        match self {
+            Self::Real => time::RuntimeClock::Real,
+            Self::Custom(clock) => time::RuntimeClock::Custom(clock.clone()),
+            #[cfg(feature = "test-util")]
+            Self::Paused => time::RuntimeClock::Paused(time::PausedClock::new()),
+        }
+    }
+}
+
 /// Builder for [`Runtime`].
 #[derive(Debug, Clone)]
 pub struct RuntimeBuilder {
@@ -470,7 +622,7 @@ pub struct RuntimeBuilder {
     local_queue_size: usize,
     event_interval: u32,
     #[cfg(feature = "time")]
-    clock: Option<time::ClockHandle>,
+    clock: BuilderClock,
 }
 
 impl Default for RuntimeBuilder {
@@ -488,7 +640,7 @@ impl RuntimeBuilder {
             local_queue_size: 64,
             thread_affinity: HashSet::new(),
             #[cfg(feature = "time")]
-            clock: None,
+            clock: BuilderClock::Real,
         }
     }
 
@@ -525,7 +677,23 @@ impl RuntimeBuilder {
     /// Sets a custom [`Clock`](time::Clock) for the runtime's timers.
     #[cfg(feature = "time")]
     pub fn clock(&mut self, clock: Arc<dyn time::Clock>) -> &mut Self {
-        self.clock = Some(time::ClockHandle(clock));
+        self.clock = BuilderClock::Custom(time::ClockHandle(clock));
+        self
+    }
+
+    /// Configures whether the runtime starts with a paused, auto-advancing
+    /// clock.
+    ///
+    /// Passing `true` starts the runtime with time paused, as if
+    /// [`time::pause`] were called immediately on startup.
+    /// Passing `false` restores the default real-time clock.
+    #[cfg(feature = "test-util")]
+    pub fn start_paused(&mut self, start_paused: bool) -> &mut Self {
+        self.clock = if start_paused {
+            BuilderClock::Paused
+        } else {
+            BuilderClock::Real
+        };
         self
     }
 
@@ -553,7 +721,10 @@ impl RuntimeBuilder {
             executor: Rc::new(executor),
             driver: Rc::new(RefCell::new(driver)),
             #[cfg(feature = "time")]
-            timer_runtime: Rc::new(RefCell::new(TimerRuntime::new(clock.clone()))),
+            timer_runtime: Rc::new(RefCell::new(TimerRuntime::with_clock(clock.build()))),
+            root_woken: RootWakerSlot::new(),
+            #[cfg(feature = "test-util")]
+            auto_advance_inhibit_count: Rc::new(Cell::new(0)),
         })
     }
 }

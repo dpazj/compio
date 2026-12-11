@@ -6,7 +6,29 @@ use std::{
 
 use compio_log::{debug, instrument};
 
+#[cfg(feature = "test-util")]
+use super::PausedClock;
 use super::{ClockHandle, Instant};
+
+#[derive(Debug, Default)]
+pub(crate) enum RuntimeClock {
+    #[default]
+    Real,
+    Custom(ClockHandle),
+    #[cfg(feature = "test-util")]
+    Paused(PausedClock),
+}
+
+impl RuntimeClock {
+    pub fn now(&self) -> Instant {
+        match self {
+            Self::Real => Instant::from_std(std::time::Instant::now()),
+            Self::Custom(clock) => Instant::from_std(clock.0.now()),
+            #[cfg(feature = "test-util")]
+            Self::Paused(clock) => clock.now(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct TimerKey {
@@ -18,11 +40,16 @@ pub(crate) struct TimerKey {
 pub(crate) struct TimerRuntime {
     generation: u64,
     wheel: BTreeMap<TimerKey, Option<Waker>>,
-    clock: Option<ClockHandle>,
+    clock: RuntimeClock,
 }
 
 impl TimerRuntime {
-    pub fn new(clock: Option<ClockHandle>) -> Self {
+    #[cfg(test)]
+    pub fn new() -> Self {
+        Self::with_clock(RuntimeClock::Real)
+    }
+
+    pub fn with_clock(clock: RuntimeClock) -> Self {
         Self {
             generation: 0,
             wheel: BTreeMap::default(),
@@ -31,9 +58,64 @@ impl TimerRuntime {
     }
 
     pub fn now(&self) -> Instant {
+        self.clock.now()
+    }
+
+    #[cfg(feature = "test-util")]
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.wheel.first_key_value().map(|(key, _)| key.deadline)
+    }
+
+    #[cfg(feature = "test-util")]
+    pub fn paused_clock(&self) -> Option<PausedClock> {
         match &self.clock {
-            Some(clock) => Instant::from_std(clock.0.now()),
-            None => Instant::from_std(std::time::Instant::now()),
+            RuntimeClock::Paused(clock) => Some(clock.clone()),
+            RuntimeClock::Real | RuntimeClock::Custom(_) => None,
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    #[track_caller]
+    pub fn pause(&mut self) {
+        match &self.clock {
+            RuntimeClock::Real => {
+                self.clock = RuntimeClock::Paused(PausedClock::new());
+            }
+            RuntimeClock::Paused(clock) => clock.pause(),
+            RuntimeClock::Custom(_) => {
+                panic!("cannot pause time on a runtime with a custom Clock")
+            }
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    #[track_caller]
+    pub fn resume(&self) {
+        match &self.clock {
+            RuntimeClock::Paused(clock) => clock.resume(),
+            RuntimeClock::Real | RuntimeClock::Custom(_) => {
+                panic!("cannot resume time: clock is not paused")
+            }
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    pub fn assert_paused(&self) {
+        match &self.clock {
+            RuntimeClock::Paused(clock) if clock.is_paused() => {}
+            _ => panic!("cannot advance time: clock is not paused"),
+        }
+    }
+
+    #[cfg(feature = "test-util")]
+    pub fn advance_paused(&self, duration: Duration) {
+        match &self.clock {
+            RuntimeClock::Paused(clock) => {
+                clock.advance(duration);
+            }
+            RuntimeClock::Real | RuntimeClock::Custom(_) => {
+                panic!("cannot advance time: clock is not paused")
+            }
         }
     }
 
@@ -61,26 +143,26 @@ impl TimerRuntime {
         Some(key)
     }
 
-    /// Update the waker for a timer.
-    pub fn update_waker(&mut self, key: &TimerKey, waker: &Waker) {
+    /// Update the waker for a timer, returning any replaced waker so the caller
+    /// can drop it after releasing the `RefCell` borrow.
+    pub fn update_waker(&mut self, key: &TimerKey, waker: &Waker) -> Option<Waker> {
         // Only set the waker if the timer is not completed
-        let Some(w) = self.wheel.get_mut(key) else {
-            return;
-        };
+        let w = self.wheel.get_mut(key)?;
 
         // If there's already a waker set, check for duplication
         if let Some(w) = w
             && waker.will_wake(w)
         {
-            return;
+            return None;
         }
 
-        *w = Some(waker.clone())
+        w.replace(waker.clone())
     }
 
-    /// Cancel a timer.
-    pub fn cancel(&mut self, key: &TimerKey) {
-        self.wheel.remove(key);
+    /// Cancel a timer, returning any stored waker so the caller can drop it
+    /// after releasing the `RefCell` borrow.
+    pub fn cancel(&mut self, key: &TimerKey) -> Option<Waker> {
+        self.wheel.remove(key).flatten()
     }
 
     /// Get the minimum timeout duration for the next poll.
@@ -91,10 +173,13 @@ impl TimerRuntime {
         })
     }
 
-    /// Wake all the timer futures that have reached their deadline.
-    pub fn wake(&mut self) {
+    /// Extract all wakers for timer futures that have reached their deadline.
+    ///
+    /// Callers must drop their `RefCell` borrow before waking the returned
+    /// wakers, because a waker may cancel or drop another timer.
+    pub fn take_expired(&mut self) -> Vec<Waker> {
         if self.wheel.is_empty() {
-            return;
+            return Vec::new();
         }
 
         let now = self.now();
@@ -103,23 +188,25 @@ impl TimerRuntime {
             generation: u64::MAX,
         };
 
-        let expired = self.wheel.extract_if(due, |_, _| true);
-        for (_, w) in expired {
-            if let Some(w) = w {
-                w.wake();
-            }
-        }
+        self.wheel
+            .extract_if(due, |_, _| true)
+            .filter_map(|(_, w)| w)
+            .collect()
     }
 
-    pub fn poll_timer(&mut self, cx: &mut Context<'_>, key: &TimerKey) -> Poll<()> {
+    pub fn poll_timer(
+        &mut self,
+        cx: &mut Context<'_>,
+        key: &TimerKey,
+    ) -> (Poll<()>, Option<Waker>) {
         instrument!(compio_log::Level::DEBUG, "poll_timer", ?cx, ?key);
         if self.is_completed(key) {
             debug!("ready");
-            Poll::Ready(())
+            (Poll::Ready(()), None)
         } else {
             debug!("pending");
-            self.update_waker(key, cx.waker());
-            Poll::Pending
+            let old = self.update_waker(key, cx.waker());
+            (Poll::Pending, old)
         }
     }
 }

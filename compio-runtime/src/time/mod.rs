@@ -5,8 +5,15 @@ use std::{error::Error, fmt::Display, future::Future, time::Duration};
 mod instant;
 pub use instant::Instant;
 
+#[cfg(feature = "test-util")]
+mod paused;
+#[cfg(feature = "test-util")]
+pub(crate) use paused::{PausedClock, did_pause_clock};
+#[cfg(feature = "test-util")]
+pub use paused::{advance, pause, resume};
+
 mod runtime;
-pub(crate) use runtime::TimerRuntime;
+pub(crate) use runtime::{RuntimeClock, TimerRuntime};
 
 mod future;
 pub use future::{Interval, Sleep, Timeout};
@@ -47,6 +54,12 @@ impl Display for Elapsed {
 
 impl Error for Elapsed {}
 
+/// Roughly 30 years from now.
+/// 1000 years overflows on macOS, 100 years overflows on FreeBSD.
+fn safe_delay(duration: Duration) -> Duration {
+    duration.min(Duration::from_secs(86400 * 365 * 30))
+}
+
 /// Waits until `duration` has elapsed.
 ///
 /// Equivalent to [`sleep_until(Instant::now() + duration)`](sleep_until). An
@@ -73,7 +86,7 @@ impl Error for Elapsed {}
 ///
 /// Panic if not running under a `Runtime`.
 pub fn sleep(duration: Duration) -> Sleep {
-    Sleep::new(now() + duration)
+    Sleep::new(now() + safe_delay(duration))
 }
 
 /// Waits until `deadline` is reached.
@@ -112,7 +125,14 @@ pub fn sleep_until(deadline: impl Into<Instant>) -> Sleep {
 ///
 /// Panic if not running under a `Runtime`.
 pub fn timeout<F: Future>(duration: Duration, future: F) -> Timeout<F> {
-    Timeout::new(now() + duration, future)
+    let sleep = match now().checked_add(duration) {
+        Some(deadline) => Some(Sleep::new(deadline)),
+        None => {
+            crate::Runtime::with_current(|_| ());
+            None
+        }
+    };
+    Timeout::from_sleep(sleep, future)
 }
 
 /// Require a [`Future`] to complete before the specified instant in time.
@@ -229,7 +249,7 @@ pub fn interval_at(start: impl Into<Instant>, period: Duration) -> Interval {
 
 #[test]
 fn timer_min_timeout() {
-    let mut runtime = TimerRuntime::new(None);
+    let mut runtime = TimerRuntime::new();
     assert_eq!(runtime.min_timeout(), None);
 
     let now = Instant::now();
